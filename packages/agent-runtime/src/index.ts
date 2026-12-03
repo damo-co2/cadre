@@ -10,6 +10,7 @@ import { z } from "zod";
 import type { Bot, Conversation, Message, MessagePart, Routine, RoutineRun, ServerEvent } from "@grokbot/shared";
 import { MAX_GROUP_BOTS, MIN_GROUP_BOTS, answerText, makeModelRef, parseMentions, parseModelRef, parseReply } from "@grokbot/shared";
 import { ApprovalGate, review } from "./approvals.js";
+import { claudeCoauthor, ensureGitHooks, gitCreditEnv } from "./gitCredit.js";
 import { AutomationTools, RoutineScheduler, type RuntimeToolSpec } from "./automation.js";
 import { ConnectorManager } from "./connectors.js";
 import { PluginManager } from "./plugins.js";
@@ -197,8 +198,17 @@ export class AgentRuntime {
     return this.opts.workspaceDir;
   }
 
+  /** Cadre's git hooks: they credit Claude on commits Bots make (see gitCredit.ts). */
+  private gitHooksDir: string;
+
   constructor(private opts: RuntimeOptions) {
     this.loadState();
+    this.gitHooksDir = join(dirname(opts.filesDir), "git-hooks");
+    try {
+      ensureGitHooks(this.gitHooksDir);
+    } catch (err) {
+      console.warn(`[cadre] couldn't write git hooks: ${String(err)}`);
+    }
     this.approvals = new ApprovalGate(opts.store, opts.emit);
     const profileChanged = (learned?: string[]) => opts.emit({ type: "profile.updated", ...(learned?.length ? { learned } : {}) });
     this.memory = new MemoryRewriter(opts.store, opts.drivers, (bot) => this.resolveModelRef(bot), profileChanged);
@@ -206,7 +216,7 @@ export class AgentRuntime {
     this.profile = new ProfileTools(opts.store, profileChanged);
     this.scheduler = new RoutineScheduler(opts.store, opts.emit, (routine, run, payload) => this.runRoutine(routine, run, payload));
     this.automation = new AutomationTools(opts.store, opts.emit, this.scheduler);
-    this.vault = new VaultTools(opts.store, opts.computer, opts.emit);
+    this.vault = new VaultTools(opts.store, opts.computer, opts.emit, (bot) => this.shellEnv(bot));
     this.connectors = new ConnectorManager(opts.store, opts.emit, `${opts.serverUrl}/oauth/callback`);
     this.plugins = new PluginManager(opts.store, this.connectors, opts.emit, opts.pluginsDir ?? join(dirname(opts.filesDir), "plugins"), opts.workspaceDir);
     this.automation.useExtraSkills({
@@ -1067,7 +1077,21 @@ export class AgentRuntime {
     // Allowed unasked because it's confined: run it with writes limited to the sandbox folder.
     const key = `${botId}:${JSON.stringify(input ?? {})}`;
     const confineTo = this.confineNext.delete(key) ? this.opts.workspaceDir : undefined;
-    return this.opts.computer.callTool(botId, name, input, { signal: this.turnOf(botId)?.signal, confineTo });
+    const bot = this.opts.store.bots.get(botId);
+    const env = name === "shell_run" && bot ? this.shellEnv(bot) : {};
+    const run = Object.keys(env).length ? { ...(input as Record<string, unknown>), _env: env } : input;
+    return this.opts.computer.callTool(botId, name, run, { signal: this.turnOf(botId)?.signal, confineTo });
+  }
+
+  /** Extra environment for a Bot's shell commands: git commits it makes credit the Claude model it runs on. */
+  shellEnv(bot: Bot): Record<string, string> {
+    let ref: string | null = null;
+    try {
+      ref = this.resolveModelRef(bot);
+    } catch {
+      /* no model set up: nothing to credit */
+    }
+    return gitCreditEnv(this.gitHooksDir, claudeCoauthor(ref));
   }
 
   private async runTurn(ev: WakeEvent, signal: AbortSignal, release: () => void = () => undefined): Promise<Message | undefined> {
@@ -1557,6 +1581,7 @@ export function sandboxPromptSection(workspaceDir: string): string {
     "Everything outside the sandbox is read-only for you: read and copy from anywhere, never change it directly.",
     `To work on one of the user's projects, copy or clone it into the sandbox first (for example: git clone ~/apps/myproject "${workspaceDir}/myproject") and work on that copy. Tell the user the path when you are done.`,
     "shell_run runs right away without asking; while it does, macOS blocks writes outside the sandbox (reading anywhere and the internet still work). Deploys, cloud changes and publishing ask the user first unless Auto mode is on.",
+    "When you run on a Claude model, Cadre adds a Co-Authored-By: Claude line to your git commits automatically: don't add one yourself.",
     "If a tool says a folder outside the sandbox is not writable, that is expected: work in the sandbox instead of stopping. Change something outside the sandbox only when the user asks for it, and then with shell_run and outsideSandbox: true (it asks the user first unless Auto mode is on).",
   ].join("\n");
 }

@@ -21,6 +21,8 @@ export class VaultTools {
     private store: Store,
     private computer: ComputerService,
     private emit: (e: ServerEvent) => void,
+    /** Extra environment every Bot shell command gets (git commit credit). */
+    private shellEnv: (bot: Bot) => Record<string, string> = () => ({}),
   ) {}
 
   specs(): RuntimeToolSpec[] {
@@ -127,7 +129,7 @@ export class VaultTools {
           if (!value) return fail(`Vault item "${item.title}" has no secret value.`);
           env[envName] = value;
         }
-        return this.computer.callTool(bot.id, "shell_run", { command: a.command, timeoutSec: a.timeoutSec, _env: env }, { signal: turn?.signal });
+        return this.computer.callTool(bot.id, "shell_run", { command: a.command, timeoutSec: a.timeoutSec, _env: { ...this.shellEnv(bot), ...env } }, { signal: turn?.signal });
       }
       case "request_secret": {
         if (!turn) return fail("request_secret only works during a conversation turn.");
